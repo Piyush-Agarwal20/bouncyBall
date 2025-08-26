@@ -1,0 +1,324 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no" />
+  <title>Neon Ring Escape — Mobile-Ready</title>
+  <style>
+    :root { --bg: #050505; --ring: #fff7c6; --accent: #ffd95e; }
+    html, body { height: 100%; }
+    body {
+      margin: 0; background: var(--bg); color: #e8e8e8;
+      font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, Inter, Arial, sans-serif;
+      overflow: hidden; touch-action: none; -webkit-user-select: none; user-select: none;
+    }
+    #wrap { width: 100vw; height: 100dvh; position: relative; }
+    #canvas { position: absolute; inset: 0; display:block; width:100%; height:100%; background: #050505; }
+
+    /* HUD */
+    #hud { position:absolute; inset:0; pointer-events:none; display:grid; grid-template-rows:auto 1fr auto; padding:10px; }
+    .row{ display:flex; align-items:center; gap:10px; }
+    .top{ justify-content: space-between; }
+    .chip{
+      background: rgba(255,255,255,.06);
+      border:1px solid rgba(255,255,255,.22);
+      border-radius:999px; padding:6px 12px; backdrop-filter: blur(8px);
+      box-shadow:0 0 18px rgba(255,255,160,.25), 0 0 36px rgba(255,255,120,.12);
+      text-shadow: 0 0 6px rgba(255,255,180,.35);
+    }
+    button.chip-btn {
+      pointer-events:auto; cursor:pointer; color:#111; background: var(--accent);
+      border:none; border-radius:999px; padding:8px 14px; font-weight:700;
+      box-shadow:0 0 8px rgba(255,255,160,.8), 0 0 20px rgba(255,255,160,.4);
+    }
+    #hint{ justify-content:center; opacity:.8; transition: opacity .3s ease; }
+
+    /* On-screen arrows */
+    #onScreenControls { position: absolute; bottom: 18px; width: 100%; display: flex; justify-content: space-between; padding: 0 24px; gap: 16px; pointer-events: auto; }
+    .arrowBtn {
+      width: 72px; height: 72px; border-radius: 20px; display: flex; align-items: center; justify-content: center; font-size: 30px; color: #0b0b0b; user-select: none;
+      background: linear-gradient(135deg, #ffe36b, #ffd24d 60%, #ffc83d);
+      border: 0; box-shadow: 0 0 20px rgba(255, 220, 120, 0.65), 0 0 40px rgba(255, 220, 120, 0.35);
+    }
+    .arrowBtn:active { transform: scale(0.98); }
+
+    /* Banner */
+    #banner { position:absolute; inset:0; display:grid; place-items:center; pointer-events:none; font-weight:800; font-size: clamp(24px, 6vw, 56px); letter-spacing: 1px; color:#ffeaa0; text-shadow: 0 0 8px rgba(255,255,160,.8), 0 0 24px rgba(255,255,160,.35); opacity:0; transition: opacity .3s ease; }
+    #banner.show { opacity: 1; }
+  </style>
+</head>
+<body>
+  <div id="wrap">
+    <canvas id="canvas"></canvas>
+
+    <div id="hud">
+      <div class="row top">
+        <div class="row" style="gap:10px; align-items:center;">
+          <div class="chip">⏱️ <span id="score">0.0</span>s</div>
+          <div class="chip">Lv <span id="level">1</span></div>
+        </div>
+        <div class="row" style="gap:10px; pointer-events:auto; align-items:center;">
+          <div class="chip">🏆 Best: <span id="best">0.0</span>s</div>
+          <button id="restart" class="chip-btn">Restart</button>
+        </div>
+      </div>
+      <div class="row" id="hint"><div class="chip">Drag or use arrows to steer • Survive as long as you can</div></div>
+      <div class="row" id="controls">
+        <div class="chip">Balls: <span id="balls">0</span></div>
+      </div>
+    </div>
+
+    <div id="onScreenControls">
+      <button id="leftBtn" class="arrowBtn" aria-label="Rotate Left">⟵</button>
+      <button id="rightBtn" class="arrowBtn" aria-label="Rotate Right">⟶</button>
+    </div>
+
+    <div id="banner">GAME OVER</div>
+  </div>
+
+  <script>
+    // ========= Canvas, sizing, DPR =========
+    const canvas = document.getElementById('canvas');
+    const ctx = canvas.getContext('2d', { alpha: false });
+    let DPR = Math.min(2, window.devicePixelRatio || 1);
+    function fitCanvas(){
+      const rect = canvas.getBoundingClientRect();
+      canvas.width = Math.max(1, Math.floor(rect.width * DPR));
+      canvas.height = Math.max(1, Math.floor(rect.height * DPR));
+    }
+    addEventListener('resize', fitCanvas, { passive:true });
+    addEventListener('orientationchange', ()=>{ setTimeout(fitCanvas, 50); }, { passive:true });
+
+    // ========= UI =========
+    const ui = {
+      score: document.getElementById('score'),
+      best: document.getElementById('best'),
+      level: document.getElementById('level'),
+      balls: document.getElementById('balls'),
+      restart: document.getElementById('restart'),
+      hint: document.getElementById('hint'),
+      leftBtn: document.getElementById('leftBtn'),
+      rightBtn: document.getElementById('rightBtn'),
+      banner: document.getElementById('banner'),
+    };
+
+    // ========= Haptics =========
+    function buzz(pattern){ try { if (navigator.vibrate) navigator.vibrate(pattern); } catch {} }
+
+    // ========= Game state =========
+    const STATE = { PLAY: 'play', OVERFLOW: 'overflow' };
+    let state = STATE.PLAY;
+    let startedAt = performance.now();
+    let elapsed = 0; // ms
+    let best = parseFloat(localStorage.getItem('nre_best') || '0');
+    ui.best.textContent = best.toFixed(1);
+
+    // End-game rules
+    const GAME_OVER_AT = 40;          // when balls >= this during play -> game over
+    const OVERFLOW_GOAL = 260;        // target count inside arena after GO for visuals
+    const OVERFLOW_SPAWN_RATE = 110;  // balls per second during overflow
+
+    // World
+    const world = {
+      cx: () => canvas.width / 2,
+      cy: () => canvas.height / 2,
+      R:  () => Math.min(canvas.width, canvas.height) * 0.33,
+      ringWidth: 6,
+      gapDeg: 42,       // wider start
+      minGapDeg: 26,    // wider minimum
+      angle: 0,
+      omega: 0,         // player angular velocity (rad/s)
+      targetOmega: 0,   // target from input
+      baseOmega: (Math.random() > 0.5 ? 1 : -1) * Math.PI * 0.25, // auto-rotation
+      maxOmega: Math.PI * 1.2,
+      accel: Math.PI * 5,
+      wobbleAmpDeg: 0,  // increases at higher levels
+    };
+
+    // ========= Difficulty manager =========
+    let level = 1; ui.level.textContent = level;
+    let nextLevelAt = 10;                     // seconds
+    let nextReverseAt = 12 + Math.random()*4; // seconds
+    let nextWaveAt = 8 + Math.random()*6;     // seconds
+    let levelSpeedBonus = 0; // influences speedMultiplier
+
+    function levelUp(){
+      level++; ui.level.textContent = level; buzz([20,40,20]);
+      levelSpeedBonus += 0.05;                          // slightly faster balls
+      world.minGapDeg = Math.max(20, world.minGapDeg - 1); // still generous
+      if (level >= 3) world.wobbleAmpDeg = Math.min(8, 2 + (level-3)*1.5);
+      spawn(Math.min(4, 1 + Math.floor(level/2)));      // spawn bump
+      nextLevelAt += 12;                                 // next checkpoint ~12s later
+    }
+
+    // ========= Balls =========
+    const COLORS = ['#60ffa7','#7df','#ff8c3a','#ff5fa3','#aef14a','#c8f','#47f','#ff4','#4ff'];
+    const balls = [];
+    const exBalls = []; // escaped balls that fly off-screen
+    const BASE_SPEED = 50; // px/s at DPR=1
+    const GUSH_ACCEL = 28 * DPR; // small outward accel along velocity for escaped balls
+    const EX_SPEED_MAX = 450 * DPR; // cap so they don't go infinite
+
+    function speedMultiplier(){
+      const t = elapsed/1000; 
+      return Math.min(1 + t * 0.010 + levelSpeedBonus, 2.0);
+    }
+
+    function spawn(n){
+      for(let i=0;i<n;i++){
+        const ang = Math.random()*Math.PI*2;
+        const s = (BASE_SPEED + Math.random()*20) * DPR * speedMultiplier();
+        balls.push({
+          x: world.cx() + (Math.random()*6-3)*DPR,
+          y: world.cy() + (Math.random()*6-3)*DPR,
+          vx: Math.cos(ang) * s,
+          vy: Math.sin(ang) * s,
+          r: 6 * DPR,
+          color: COLORS[Math.floor(Math.random()*COLORS.length)],
+          speed: s,
+        });
+      }
+      ui.balls.textContent = balls.length + (state===STATE.PLAY ? ('/' + GAME_OVER_AT) : '');
+    }
+
+    function reset(){
+      balls.length = 0; exBalls.length = 0;
+      state = STATE.PLAY; level = 1; levelSpeedBonus = 0; nextLevelAt = 10; nextReverseAt = 12 + Math.random()*4; nextWaveAt = 8 + Math.random()*6;
+      ui.level.textContent = level; ui.banner.classList.remove('show');
+      world.angle = 0; world.omega = 0; world.targetOmega = 0; world.gapDeg = 42; world.minGapDeg = 26; world.wobbleAmpDeg = 0;
+      world.baseOmega = (Math.random() > 0.5 ? 1 : -1) * Math.PI * 0.25;
+      startedAt = performance.now(); elapsed = 0;
+      spawn(2);
+      ui.hint.style.opacity = 0.8;
+    }
+
+    // ========= Update & Draw =========
+    function update(dt){
+      const seconds = elapsed/1000;
+      // Rotate ring (auto + player) with input blend
+      const diff = world.targetOmega - world.omega; const step = Math.sign(diff) * Math.min(Math.abs(diff), world.accel * dt); world.omega += step;
+      const blend = Math.min(1, Math.abs(world.omega) / Math.max(1e-6, world.maxOmega)); const effective = world.baseOmega * (1 - blend) + world.omega; world.angle += effective * dt;
+
+      if (state === STATE.PLAY) {
+        // Difficulty timeline
+        if (seconds >= nextLevelAt) levelUp();
+        if (seconds >= nextReverseAt) { world.baseOmega = -world.baseOmega; buzz(25); nextReverseAt += 10 + Math.random()*6; }
+        if (seconds >= nextWaveAt) { spawn(Math.min(6, 2 + Math.floor(level/2))); nextWaveAt += 9 + Math.random()*6; }
+        // Shrink gap slowly
+        world.gapDeg = Math.max(world.minGapDeg, 42 - seconds*0.12);
+      }
+
+      const cx = world.cx(), cy = world.cy(), R  = world.R();
+      const wobble = (world.wobbleAmpDeg>0 ? Math.sin(seconds*1.2) * world.wobbleAmpDeg * Math.PI/180 : 0);
+      const gap = world.gapDeg * Math.PI/180, gapCenter = world.angle + wobble;
+
+      // Balls physics
+      for (let i = balls.length - 1; i >= 0; i--) {
+        const b = balls[i]; b.x += b.vx * dt; b.y += b.vy * dt; const dx = b.x - cx, dy = b.y - cy; const dist = Math.hypot(dx, dy);
+        if (dist >= R - b.r) {
+          const phi = Math.atan2(dy, dx); const dAng = Math.atan2(Math.sin(phi - gapCenter), Math.cos(phi - gapCenter)); const nx = dx / dist, ny = dy / dist; const vdot = b.vx*nx + b.vy*ny;
+          if (Math.abs(dAng) <= gap/2 && vdot > 0) {
+            // Escaped: keep moving outward; add gentle gush acceleration along its velocity
+            exBalls.push({ x:b.x, y:b.y, vx:b.vx, vy:b.vy, r:b.r, color:b.color, life: 0 });
+            balls.splice(i, 1);
+            ui.balls.textContent = balls.length + (state===STATE.PLAY ? ('/' + GAME_OVER_AT) : '');
+            spawn(state === STATE.PLAY ? 2 : 4);
+            buzz(15);
+            continue;
+          }
+          // Otherwise reflect on ring
+          b.vx = b.vx - 2*vdot*nx; b.vy = b.vy - 2*vdot*ny; const sp = Math.hypot(b.vx,b.vy) || 1; const target = (BASE_SPEED + Math.random()*20) * DPR * speedMultiplier(); b.vx = (b.vx/sp) * target * (0.98 + Math.random()*0.04); b.vy = (b.vy/sp) * target * (0.98 + Math.random()*0.04); b.x = cx + nx*(R - b.r - 0.5*DPR); b.y = cy + ny*(R - b.r - 0.5*DPR); buzz(5);
+        }
+      }
+
+      // Trigger game over → overflow mode
+      if (state === STATE.PLAY && balls.length >= GAME_OVER_AT) {
+        state = STATE.OVERFLOW; ui.banner.textContent = 'GAME OVER'; ui.banner.classList.add('show'); ui.hint.style.opacity = 0; buzz([60, 60, 60]);
+      }
+
+      // In overflow, keep spawning to fill the circle and let escapes fly out
+      if (state === STATE.OVERFLOW) {
+        const need = Math.max(0, OVERFLOW_GOAL - balls.length); if (need > 0) { const toSpawn = Math.min(need, Math.ceil(OVERFLOW_SPAWN_RATE * dt)); spawn(toSpawn); }
+      }
+
+      // Update escaped balls (fly off-screen with a tiny outward acceleration)
+      for (let i = exBalls.length - 1; i >= 0; i--) {
+        const e = exBalls[i];
+        // accelerate along velocity direction (gush)
+        const sp = Math.hypot(e.vx, e.vy) || 1;
+        const ux = e.vx / sp, uy = e.vy / sp;
+        e.vx = Math.sign(e.vx) * Math.min(EX_SPEED_MAX, Math.abs(e.vx + ux * GUSH_ACCEL * dt));
+        e.vy = Math.sign(e.vy) * Math.min(EX_SPEED_MAX, Math.abs(e.vy + uy * GUSH_ACCEL * dt));
+        e.x += e.vx * dt; e.y += e.vy * dt;
+        e.life += dt;
+        // Remove when off-screen (with margin)
+        if (e.x < -120 || e.y < -120 || e.x > canvas.width + 120 || e.y > canvas.height + 120) {
+          exBalls.splice(i,1);
+        }
+      }
+    }
+
+    function draw(){
+      ctx.fillStyle = '#050505'; ctx.fillRect(0,0,canvas.width,canvas.height);
+      const cx = world.cx(), cy = world.cy(), R  = world.R();
+
+      // Ring with a gap (with wobble)
+      const seconds = elapsed/1000; const wobble = (world.wobbleAmpDeg>0 ? Math.sin(seconds*1.2) * world.wobbleAmpDeg * Math.PI/180 : 0);
+      const gapRad = world.gapDeg * Math.PI/180; const start = (world.angle + wobble) + gapRad/2; const end = (world.angle + wobble) - gapRad/2 + Math.PI*2; const glow = DPR >= 2 ? 10 : 16; ctx.lineWidth = world.ringWidth * DPR; ctx.strokeStyle = '#fff7c6'; ctx.shadowBlur = glow; ctx.shadowColor = 'rgba(255,255,160,0.9)'; ctx.beginPath(); ctx.arc(cx, cy, R, start, end); ctx.stroke(); ctx.shadowBlur = 0;
+
+      // Balls inside arena
+      for (const b of balls) { ctx.beginPath(); const grd = ctx.createRadialGradient(b.x, b.y, 0, b.x, b.y, b.r*2); grd.addColorStop(0, '#ffffff'); grd.addColorStop(0.25, b.color); grd.addColorStop(1, 'rgba(0,0,0,0)'); ctx.fillStyle = grd; ctx.arc(b.x, b.y, b.r, 0, Math.PI*2); ctx.fill(); }
+
+      // Escaped balls flying off
+      if (exBalls.length) {
+        for (const b of exBalls) {
+          ctx.beginPath();
+          const grd2 = ctx.createRadialGradient(b.x, b.y, 0, b.x, b.y, b.r*2);
+          grd2.addColorStop(0, '#ffffff');
+          grd2.addColorStop(0.25, b.color);
+          grd2.addColorStop(1, 'rgba(0,0,0,0)');
+          ctx.fillStyle = grd2;
+          ctx.arc(b.x, b.y, b.r, 0, Math.PI*2);
+          ctx.fill();
+        }
+      }
+    }
+
+    // ========= Loop =========
+    let last = performance.now();
+    function tick(now){
+      const dt = Math.min(0.033, (now - last)/1000); // cap to ~30ms
+      if (state === STATE.PLAY) {
+        elapsed = now - startedAt; ui.score.textContent = (elapsed/1000).toFixed(1);
+        if (elapsed/1000 > best){ best = elapsed/1000; ui.best.textContent = best.toFixed(1); localStorage.setItem('nre_best', String(best)); }
+      }
+      update(dt); draw(); if (elapsed > 4000 && state===STATE.PLAY) ui.hint.style.opacity = 0;
+      last = now; requestAnimationFrame(tick);
+    }
+
+    // ========= Input =========
+    const keys = new Set();
+    addEventListener('keydown', (e)=>{ if (e.code === 'ArrowLeft' || e.code==='KeyA'){ keys.add('L'); } if (e.code === 'ArrowRight'|| e.code==='KeyD'){ keys.add('R'); } setTargetOmega(); });
+    addEventListener('keyup', (e)=>{ if (e.code === 'ArrowLeft' || e.code==='KeyA'){ keys.delete('L'); } if (e.code === 'ArrowRight'|| e.code==='KeyD'){ keys.delete('R'); } setTargetOmega(); });
+    function setTargetOmega(){ let x = 0; if (state!==STATE.PLAY){ world.targetOmega = 0; return; } if (keys.has('L')) x -= 1; if (keys.has('R')) x += 1; if (heldLeft) x -= 1; if (heldRight) x += 1; x = Math.max(-1, Math.min(1, x)); world.targetOmega = x * world.maxOmega; }
+
+    let dragging = false; let lastX = 0; let activePointer = null; let heldLeft = false, heldRight = false;
+    function normFromDx(dx){ return Math.max(-1, Math.min(1, dx / (window.innerWidth * 0.15))); }
+    canvas.addEventListener('pointerdown', (e)=>{ if (state!==STATE.PLAY) return; activePointer = e.pointerId; dragging = true; lastX = e.clientX; e.preventDefault(); try{ canvas.setPointerCapture(e.pointerId); }catch{} }, { passive:false });
+    canvas.addEventListener('pointermove', (e)=>{ if (!dragging || e.pointerId !== activePointer || state!==STATE.PLAY) return; e.preventDefault(); const dx = e.clientX - lastX; lastX = e.clientX; world.targetOmega = normFromDx(dx) * world.maxOmega; }, { passive:false });
+    function endDrag(){ dragging = false; activePointer = null; world.targetOmega = 0; }
+    canvas.addEventListener('pointerup',   (e)=>{ if (e.pointerId===activePointer) { e.preventDefault(); endDrag(); setTargetOmega(); }}, { passive:false });
+    canvas.addEventListener('pointercancel',(e)=>{ if (e.pointerId===activePointer) { e.preventDefault(); endDrag(); setTargetOmega(); }}, { passive:false });
+
+    function bindHold(el, setter){ el.addEventListener('pointerdown', (e)=>{ e.preventDefault(); setter(true); setTargetOmega(); }); el.addEventListener('pointerup',   (e)=>{ e.preventDefault(); setter(false); setTargetOmega(); }); el.addEventListener('pointercancel', ()=>{ setter(false); setTargetOmega(); }); el.addEventListener('pointerleave',  ()=>{ setter(false); setTargetOmega(); }); }
+    bindHold(ui.leftBtn,  (v)=>{ heldLeft  = v; });
+    bindHold(ui.rightBtn, (v)=>{ heldRight = v; });
+
+    // ========= Controls =========
+    ui.restart.addEventListener('click', ()=>{ reset(); });
+
+    // ========= Boot =========
+    fitCanvas(); reset(); requestAnimationFrame(tick);
+  </script>
+</body>
+</html>
